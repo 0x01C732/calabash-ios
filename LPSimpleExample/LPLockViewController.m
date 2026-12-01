@@ -5,8 +5,63 @@
 
 #import "LPLockViewController.h"
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <Security/Security.h>
 
 static NSString *const LPLockDefaultMessage = @"Unlock to continue.";
+static NSString *const LPLockPrompt = @"Unlock LPSimpleExample";
+
+#pragma mark - iOS 8 keychain authentication
+
+// iOS 8 has no LocalAuthentication policy that falls back to the device
+// passcode, so a phone without Touch ID (or with none enrolled) could never
+// unlock. Reading a keychain item protected by "user presence" makes iOS show
+// Touch ID with an "Enter Passcode" fallback, or the passcode alone, which is
+// the same thing LAPolicyDeviceOwnerAuthentication gives on iOS 9+.
+// These calls block, so run them off the main thread.
+
+static NSString *const LPLockKeychainService = @"LPSimpleExample.lock";
+
+// Makes sure the protected item exists. Fails when no passcode is set.
+static OSStatus LPLockAddKeychainItem(void) {
+    CFErrorRef accessError = NULL;
+    SecAccessControlRef access =
+        SecAccessControlCreateWithFlags(kCFAllocatorDefault,
+                                        kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                                        kSecAccessControlUserPresence,
+                                        &accessError);
+    if (access == NULL) {
+        if (accessError != NULL) {
+            CFRelease(accessError);
+        }
+        return errSecParam;
+    }
+
+    NSDictionary *attributes = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: LPLockKeychainService,
+        (__bridge id)kSecValueData: [@"lock" dataUsingEncoding:NSUTF8StringEncoding],
+        (__bridge id)kSecUseNoAuthenticationUI: @YES,
+        (__bridge id)kSecAttrAccessControl: (__bridge_transfer id)access,
+    };
+    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)attributes, NULL);
+    return status == errSecDuplicateItem ? errSecSuccess : status;
+}
+
+// Shows the Touch ID / passcode prompt. errSecSuccess means the owner verified.
+static OSStatus LPLockReadKeychainItem(void) {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: LPLockKeychainService,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecUseOperationPrompt: LPLockPrompt,
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (result != NULL) {
+        CFRelease(result);
+    }
+    return status;
+}
 
 #pragma mark - Brand palette
 
@@ -318,17 +373,14 @@ static BOOL LPReduceMotionEnabled(void) {
         return;
     }
 
-    LAContext *context = [[LAContext alloc] init];
-    LAPolicy policy;
-    if ([self isAtLeastIOS9]) {
-        // Face ID / Touch ID with the device passcode as a fallback.
-        policy = LAPolicyDeviceOwnerAuthentication;
-    } else {
-        // iOS 8 only offers biometrics. Hide the "Enter Password" button
-        // because there is no in-app password to fall back to.
-        policy = LAPolicyDeviceOwnerAuthenticationWithBiometrics;
-        context.localizedFallbackTitle = @"";
+    if (![self isAtLeastIOS9]) {
+        [self authenticateWithKeychain];
+        return;
     }
+
+    // Face ID / Touch ID with the device passcode as a fallback.
+    LAContext *context = [[LAContext alloc] init];
+    LAPolicy policy = LAPolicyDeviceOwnerAuthentication;
 
     NSError *error = nil;
     if (![context canEvaluatePolicy:policy error:&error]) {
@@ -342,7 +394,7 @@ static BOOL LPReduceMotionEnabled(void) {
 
     __weak LPLockViewController *weakSelf = self;
     [context evaluatePolicy:policy
-            localizedReason:@"Unlock LPSimpleExample"
+            localizedReason:LPLockPrompt
                       reply:^(BOOL success, NSError *evaluationError) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LPLockViewController *strongSelf = weakSelf;
@@ -362,6 +414,46 @@ static BOOL LPReduceMotionEnabled(void) {
             }
         });
     }];
+}
+
+// iOS 8 path: see LPLockAddKeychainItem.
+- (void)authenticateWithKeychain {
+    self.authenticating = YES;
+    [self setUnlockButtonEnabled:NO];
+    NSUInteger generation = self.lockGeneration;
+
+    __weak LPLockViewController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        OSStatus addStatus = LPLockAddKeychainItem();
+        OSStatus readStatus = addStatus == errSecSuccess ? LPLockReadKeychainItem() : addStatus;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LPLockViewController *strongSelf = weakSelf;
+            if (strongSelf == nil || strongSelf.lockGeneration != generation) {
+                return;
+            }
+            strongSelf.authenticating = NO;
+
+            if (addStatus != errSecSuccess) {
+                // No passcode set (or no keychain, as on the simulator).
+                [strongSelf setUnlockButtonEnabled:YES];
+                [strongSelf authenticationUnavailable:
+                    [NSError errorWithDomain:NSOSStatusErrorDomain code:addStatus userInfo:nil]];
+            } else if (readStatus == errSecSuccess) {
+                [strongSelf playUnlockAnimation];
+            } else {
+                [strongSelf setUnlockButtonEnabled:YES];
+                if (readStatus == errSecUserCanceled) {
+                    [strongSelf showMessage:LPLockDefaultMessage];
+                } else if (readStatus == errSecAuthFailed) {
+                    [strongSelf showMessage:@"Couldn't verify your identity. Try again."];
+                    [strongSelf playFailureAnimation];
+                } else {
+                    [strongSelf showMessage:@"Authentication didn't complete. Try again."];
+                }
+            }
+        });
+    });
 }
 
 #pragma mark - Animations
@@ -528,7 +620,9 @@ static BOOL LPReduceMotionEnabled(void) {
 #else
     if (error == nil) {
         [self showMessage:@"This app requires iOS 8 or later with a device passcode."];
-    } else if (error.code == LAErrorPasscodeNotSet) {
+    } else if (([error.domain isEqualToString:LAErrorDomain] && error.code == LAErrorPasscodeNotSet) ||
+               [error.domain isEqualToString:NSOSStatusErrorDomain]) {
+        // The iOS 8 keychain item can only be created when a passcode is set.
         [self showMessage:@"Set a device passcode in Settings to use this app."];
     } else {
         [self showMessage:@"This device can't verify your identity, so the app stays locked."];
